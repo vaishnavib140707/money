@@ -14,6 +14,7 @@ const labels = {
 };
 let mode = 'login';
 let auth;
+let needsConfirmation = false;
 
 function show(next, notice = '') {
     mode = next;
@@ -26,7 +27,8 @@ function show(next, notice = '') {
     password.parentElement.firstChild.textContent = mode === 'login' ? 'Password' : 'New password (8+ characters)';
     toggle.textContent = mode === 'login' ? 'Create account' : 'Back to sign in';
     toggle.hidden = mode === 'recovery';
-    byId('forgot').hidden = byId('resend').hidden = mode !== 'login';
+    byId('forgot').hidden = mode !== 'login';
+    byId('resend').hidden = mode !== 'login' || !needsConfirmation;
     status.textContent = notice;
 }
 
@@ -52,21 +54,35 @@ byId('authForm').onsubmit = async event => {
             show('login', 'Password updated. Sign in with your new password.');
         } else if (mode === 'forgot') {
             unwrap(await auth.resetPasswordForEmail(credentials.email, { redirectTo: loginURL }));
-            show('login', 'If registered, check your inbox for a reset link.');
+            show('login', 'If registered, check your inbox for a reset link. Email delivery may be limited.');
         } else if (mode === 'resend') {
             unwrap(await auth.resend({ type: 'signup', email: credentials.email, options }));
-            show('login', 'Check your inbox for a confirmation link.');
+            show('login', 'Confirmation requested. Email delivery may be limited.');
         } else {
             const result = mode === 'signup'
                 ? await auth.signUp({ ...credentials, options })
                 : await auth.signInWithPassword(credentials);
-            const {session} = unwrap(result);
-            if (session) return location.replace('index.html');
-            if (mode === 'signup') show('login', 'Check your email to confirm your account before signing in.');
-            else status.textContent = 'No session received. Try again or check your browser storage settings.';
+            const {session, user} = unwrap(result);
+            if (session) {
+                status.textContent = mode === 'signup'
+                    ? 'Account created. Opening your dashboard…'
+                    : 'Opening your dashboard…';
+                return location.replace('index.html');
+            }
+            // Only Supabase can issue a session. A user record alone is never enough.
+            needsConfirmation = mode === 'signup' && Boolean(user?.confirmation_sent_at)
+                && !user.email_confirmed_at;
+            show('login', needsConfirmation
+                ? 'Check your email to confirm your account before signing in. Email delivery may be limited.'
+                : 'No session received. Try signing in or check your browser storage settings.');
         }
     } catch (error) {
-        status.textContent = message(error);
+        if (error.code === 'email_not_confirmed') {
+            needsConfirmation = true;
+            show('login', message(error));
+        } else {
+            status.textContent = message(error);
+        }
     } finally {
         busy(false);
     }

@@ -8,13 +8,17 @@ The live site reflects the last deployment. Changes on a review branch are not a
 
 ## How it works
 
-1. Create an account, confirm your email if prompted, and sign in. Confirmation resend and password reset are available on the login page.
+1. Create an account with email and password. The existing Supabase project has **Confirm email disabled**. New registrations normally open the dashboard immediately using the session returned by Supabase. Returning users sign in with their password.
 2. Set this month's income and add fixed bills. The available balance subtracts bills, expenses and savings from income. A negative balance stays visible.
 3. Record purchases dated this month through today. The daily target divides the balance before today's purchases by the remaining days including today, rounded down to whole paise. Overspending reduces tomorrow's forecast. For example, ₹300 over three days gives ₹100 today. Spending ₹120 leaves ₹90 per day for the next two days.
 4. **Close today & save** locks today's purchases and reserves any unused target as savings. Closing is manual and final. Unclosed money stays available. Remove incorrect entries before closing. Open days allow corrections by removing and re-entering purchases.
 5. Goals record contributions independently across months. They do not transfer money or debit the budget. Calendar history shows spending from earlier months. Export JSON downloads all accessible monthly records and goals for the signed-in account. Keep exports private.
 
 The local calendar determines the month. A new month starts with an empty plan. Balances and bills do not roll over. The app refreshes when the day changes, so finish edits before midnight. Use one editing tab at a time. The client checks for intervening changes before writing, but simultaneous writes are not atomic.
+
+## Email delivery
+
+The default Supabase email service has not reliably delivered confirmation messages. With confirmation disabled, signup does not verify ownership of the address. Double-check the address before registering. Password resets still require email and may not arrive. A successful request does not guarantee delivery. If confirmation is required again, the app supports confirmation links and offers resend when Supabase indicates verification is pending.
 
 ## Run locally
 

@@ -29,6 +29,7 @@ rows = {}
 seen = []
 errors = []
 fail = False
+signup_response = dict(user, confirmation_sent_at="2026-01-01T00:00:00Z")
 
 
 def simulate(route):
@@ -45,7 +46,7 @@ def simulate(route):
         if path == 'user' and req.method == 'PUT':
             assert body['password'] == 'new-password'
             seen.append('updated')
-        return route.fulfill(json={'token':session,'user':user,'signup':user}.get(path, {}))
+        return route.fulfill(json={'token':session,'user':user,'signup':signup_response}.get(path, {}))
     assert path in ('monthly_budgets', 'savings_goals')
     assert req.headers['authorization'] == 'Bearer mock-token'
     filters = parse_qs(url.query)
@@ -103,7 +104,7 @@ with sync_playwright() as playwright:
     for button in ('resend','forgot'):
         loc('#'+button).click()
         loc('#authSubmit').click()
-        expect(loc('#authMessage')).to_contain_text('inbox')
+        expect(loc('#authMessage')).to_contain_text('Confirmation requested' if button == 'resend' else 'reset link')
     loc('#password').fill('wrong')
     loc('#authSubmit').click()
     expect(loc('#authMessage')).to_contain_text('Check your email')
@@ -185,6 +186,21 @@ with sync_playwright() as playwright:
     page.evaluate('localStorage.clear()')
     page.reload()
     page.wait_for_url(base+'login.html?expired')
+    expect(loc('#resend')).to_be_hidden()
+    # A missing session without confirmation evidence should not promise an email.
+    for signup_response in (user, session):
+        loc('#switchAuth').click()
+        loc('#email').fill(user['email'])
+        loc('#password').fill('example-password')
+        loc('#authSubmit').click()
+        if signup_response is user:
+            expect(loc('#authMessage')).to_contain_text('No session received')
+            expect(loc('#resend')).to_be_hidden()
+            continue
+        page.wait_for_url(base+'index.html')
+        ready()
+        page.reload()
+        ready()
     assert not errors, errors
     browser.close()
 server.shutdown()

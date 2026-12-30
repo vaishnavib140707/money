@@ -3,10 +3,10 @@
 ## Supabase dashboard
 
 1. Confirm that the project referenced in client.js is active. Under Settings → API Keys, verify the publishable key belongs to that project. Never put a service-role key or database password in this static site.
-2. Under Authentication → Providers → Email, enable email/password and confirm email. Check email rate limits, SMTP delivery and Auth logs around the reported failed login. Ask for the time, browser and visible error only. Do not collect passwords, tokens or links.
+2. Under Authentication → Providers → Email, keep email/password enabled and **Confirm email off** for the current project. This allows immediate signup without verifying address ownership. Check email rate limits, SMTP delivery and Auth logs around the reported failed login. Ask for the time, browser and visible error only. Do not collect passwords, tokens or links.
 3. Under Authentication → URL Configuration set Site URL to `https://vaishnavib140707.github.io/money/login.html` if this is the project's primary app. Add that exact URL to Redirect URLs. For a development project add `http://127.0.0.1:8000/login.html`. Avoid wildcard redirects. If the project serves other apps, preserve their settings and check impact before changing the default.
 4. Under Authentication → Email Templates ensure Confirm signup and Reset password use Supabase's `{{ .ConfirmationURL }}` link. This app expects the browser SDK's implicit callback fragment. Test links in a fresh tab. Do not send users directly to index.html for recovery.
-5. Check plan-specific email restrictions. If external recipients cannot receive email, configure a supported SMTP sender or use authorized test recipients. Keep email confirmation enabled.
+5. Default email delivery has been unreliable. Password reset still depends on email. Check delivery logs and test receipt before relying on recovery or reconsidering mandatory confirmation. No additional email service is configured by this change.
 
 ## Database review
 
@@ -78,7 +78,8 @@ commit;
 
 Use two disposable accounts A and B in staging with the public client. The SQL Editor's administrator bypasses RLS and cannot validate isolation.
 
-- [ ] Verify new registration, confirmation email delivery, resend, expired links, successful confirmation to the correct /money/ path, wrong password and unconfirmed sign-in.
+- [ ] Verify registration opens the dashboard without an email prompt, then reload, sign out and sign in again. Check incorrect passwords. The existing live version passed owner registration and login checks. Repeat with the upgraded branch.
+- [ ] If confirmation is enabled later, verify delivery, resend, expired links, unconfirmed sign-in and successful confirmation to the correct /money/ path.
 - [ ] Reproduce the friend's browser conditions with a test account. Distinguish Auth failures from missing table access in logs. Confirm normal reload, closing/reopening, token refresh past expiry, revocation, logout, browser Back and cross-tab account changes. No previous financial data should appear.
 - [ ] Request reset, follow the email link, set a new password, verify the old one fails and the new one works. Verify expired/reused links cannot reset a password.
 - [ ] Verify A can insert and update a plan and goals. Reload on another device. Compare a known existing account against a backup before editing. Ensure exports include only that account. Legacy local-only backups remain untouched and are not imported automatically.
