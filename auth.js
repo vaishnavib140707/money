@@ -1,98 +1,100 @@
+import { byId, connect, linkError, loginURL, message, recovery, unwrap } from './client.js';
 
-// MIDNIGHT MONEY - AUTHENTICATION
+const email = byId('email');
+const password = byId('password');
+const status = byId('authMessage');
+const submit = byId('authSubmit');
+const toggle = byId('switchAuth');
+const labels = {
+    login: ['Welcome back', 'Sign in'],
+    signup: ['Create your account', 'Create account'],
+    forgot: ['Reset password', 'Send reset link'],
+    resend: ['Email confirmation', 'Resend confirmation'],
+    recovery: ['Choose a new password', 'Update password']
+};
+let mode = 'login';
+let auth;
 
-// Replace these with your Supabase project values
-const SUPABASE_URL = "https://kpgmhicedrnhuryfwvim.supabase.co";
-const SUPABASE_KEY = "sb_publishable_-2rzuGEeeHVazLPaGZ4uAQ_BA3pikRp";
+function show(next, notice = '') {
+    mode = next;
+    [byId('authTitle').textContent, submit.textContent] = labels[mode];
+    password.value = '';
+    password.disabled = password.parentElement.hidden = ['forgot', 'resend'].includes(mode);
+    email.disabled = email.parentElement.hidden = mode === 'recovery';
+    password.autocomplete = mode === 'login' ? 'current-password' : 'new-password';
+    password.minLength = mode === 'login' ? 1 : 8;
+    password.parentElement.firstChild.textContent = mode === 'login' ? 'Password' : 'New password (8+ characters)';
+    toggle.textContent = mode === 'login' ? 'Create account' : 'Back to sign in';
+    toggle.hidden = mode === 'recovery';
+    byId('forgot').hidden = byId('resend').hidden = mode !== 'login';
+    status.textContent = notice;
+}
 
-const supabaseClient = window.supabase.createClient(
-    SUPABASE_URL,
-    SUPABASE_KEY
-);
+function busy(value) {
+    document.querySelectorAll('button').forEach(button => button.disabled = value);
+}
 
-const authTitle = document.getElementById("authTitle");
-const authSubtitle = document.getElementById("authSubtitle");
-const authSubmit = document.getElementById("authSubmit");
-const switchAuth = document.getElementById("switchAuth");
-const switchText = document.getElementById("switchText");
-const authMessage = document.getElementById("authMessage");
-const authForm = document.getElementById("authForm");
-const passwordInput = document.getElementById("password");
+toggle.onclick = () => show(mode === 'login' ? 'signup' : 'login');
+byId('forgot').onclick = () => show('forgot');
+byId('resend').onclick = () => show('resend');
 
-let isSignup = false;
-
-// SWITCH BETWEEN LOGIN AND SIGNUP
-switchAuth.addEventListener("click", function () {
-    isSignup = !isSignup;
-    authMessage.textContent = "";
-    authForm.reset();
-
-    if (isSignup) {
-        authTitle.textContent = "Create your account";
-        authSubtitle.textContent = "Start managing your money smarter.";
-        authSubmit.textContent = "Create account";
-        switchText.textContent = "Already have an account?";
-        switchAuth.textContent = "Sign in";
-        passwordInput.autocomplete = "new-password";
-    } else {
-        authTitle.textContent = "Welcome back";
-        authSubtitle.textContent = "Sign in to continue your financial journey.";
-        authSubmit.textContent = "Sign in";
-        switchText.textContent = "Don't have an account?";
-        switchAuth.textContent = "Sign up";
-        passwordInput.autocomplete = "current-password";
-    }
-});
-
-// HANDLE LOGIN AND SIGNUP
-authForm.addEventListener("submit", async function (event) {
+byId('authForm').onsubmit = async event => {
     event.preventDefault();
-
-    const email = document.getElementById("email").value.trim();
-    const password = passwordInput.value;
-
-    authMessage.textContent = "";
-    authSubmit.disabled = true;
-    authSubmit.textContent = "Please wait...";
-
+    if (submit.disabled) return;
+    busy(true);
+    status.textContent = 'Please wait…';
+    const credentials = { email: email.value.trim(), password: password.value };
+    const options = { emailRedirectTo: loginURL };
     try {
-        if (isSignup) {
-            const { data, error } = await supabaseClient.auth.signUp({
-                email: email,
-                password: password
-            });
-
-            if (error) throw error;
-
-            if (data.session) {
-                window.location.href = "index.html";
-            } else {
-                authMessage.style.color = "#8bb4ff";
-                authMessage.textContent =
-                    "Account created! Check your email to confirm your account.";
-            }
-
+        if (mode === 'recovery') {
+            unwrap(await auth.updateUser({ password: password.value }));
+            unwrap(await auth.signOut({ scope: 'local' }));
+            show('login', 'Password updated. Sign in with your new password.');
+        } else if (mode === 'forgot') {
+            unwrap(await auth.resetPasswordForEmail(credentials.email, { redirectTo: loginURL }));
+            show('login', 'If registered, check your inbox for a reset link.');
+        } else if (mode === 'resend') {
+            unwrap(await auth.resend({ type: 'signup', email: credentials.email, options }));
+            show('login', 'Check your inbox for a confirmation link.');
         } else {
-            const { data, error } =
-                await supabaseClient.auth.signInWithPassword({
-                    email: email,
-                    password: password
-                });
-
-            if (error) throw error;
-
-            if (data.session) {
-                window.location.href = "index.html";
-            }
+            const result = mode === 'signup'
+                ? await auth.signUp({ ...credentials, options })
+                : await auth.signInWithPassword(credentials);
+            const {session} = unwrap(result);
+            if (session) return location.replace('index.html');
+            if (mode === 'signup') show('login', 'Check your email to confirm your account before signing in.');
+            else status.textContent = 'No session received. Try again or check your browser storage settings.';
         }
-
     } catch (error) {
-        authMessage.style.color = "#ff9ca9";
-        authMessage.textContent = error.message;
+        status.textContent = message(error);
     } finally {
-        authSubmit.disabled = false;
-        authSubmit.textContent = isSignup
-            ? "Create account"
-            : "Sign in";
+        busy(false);
     }
+};
+
+async function start() {
+    try {
+        auth = connect().auth;
+        const {session} = unwrap(await auth.getSession());
+        if (linkError || (recovery && !session)) {
+            history.replaceState(null, '', loginURL);
+            show('login', 'This link is invalid or expired. Request a new link.');
+        } else if (recovery) {
+            show('recovery');
+        } else if (session) {
+            unwrap(await auth.getUser());
+            return location.replace('index.html');
+        } else {
+            show('login', new URLSearchParams(location.search).has('expired') ? 'Session ended. Sign in again.' : '');
+        }
+    } catch (error) {
+        show('login', message(error));
+    }
+    if (auth) busy(false);
+}
+start();
+
+// Opening an email link in an existing login tab can change only the fragment.
+window.addEventListener('hashchange', () => {
+    if (/access_token=|error=|error_code=/.test(location.hash)) location.reload();
 });

@@ -1,90 +1,36 @@
-
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Login | Midnight Money</title>
-    <link rel="stylesheet" href="auth.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Sign in to Managing Money to plan your budget and track spending.">
+  <meta name="referrer" content="no-referrer">
+  <title>Sign in · Managing Money</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="auth.css">
 </head>
 <body>
-
-    <main class="auth-container">
-
-        <section class="auth-brand">
-            <div class="brand-logo">midnight<span>.</span></div>
-
-            <h1>Take control of<br>
-                <span>your money.</span>
-            </h1>
-
-            <p>
-                Track your spending, build better habits,
-                and make every rupee count.
-            </p>
-
-            <div class="brand-footer">
-                YOUR MONEY. YOUR MIDNIGHT.
-            </div>
-        </section>
-
-        <section class="auth-section">
-            <div class="auth-card">
-
-                <div class="auth-header">
-                    <p class="eyebrow">WELCOME TO MIDNIGHT MONEY</p>
-                    <h2 id="authTitle">Welcome back</h2>
-                    <p id="authSubtitle">
-                        Sign in to continue your financial journey.
-                    </p>
-                </div>
-
-                <form id="authForm">
-
-                    <div class="input-group">
-                        <label for="email">Email address</label>
-                        <input
-                            type="email"
-                            id="email"
-                            placeholder="you@example.com"
-                            autocomplete="email"
-                            required
-                        >
-                    </div>
-
-                    <div class="input-group">
-                        <label for="password">Password</label>
-                        <input
-                            type="password"
-                            id="password"
-                            placeholder="Enter your password"
-                            autocomplete="current-password"
-                            minlength="6"
-                            required
-                        >
-                    </div>
-
-                    <p id="authMessage" class="auth-message"
-                       role="status" aria-live="polite"></p>
-
-                    <button type="submit" class="auth-button" id="authSubmit">
-                        Sign in
-                    </button>
-
-                </form>
-
-                <p class="auth-switch">
-                    <span id="switchText">Don't have an account?</span>
-                    <button type="button" id="switchAuth">
-                        Sign up
-                    </button>
-                </p>
-
-            </div>
-        </section>
-
-    </main>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
-<script src="auth.js"></script>>
+<main>
+  <section>
+    <div class="brand">Managing Money</div>
+    <h1>Plan the month.<br><span>Spend by the day.</span></h1>
+    <p>Set aside bills, track everyday purchases and see how much you can save tonight.</p>
+  </section>
+  <article>
+    <h2 id="authTitle">Welcome back</h2>
+    <form id="authForm" method="post">
+      <label>Email address<input type="email" id="email" autocomplete="email" required maxlength="254"></label>
+      <label>Password<input type="password" id="password" autocomplete="current-password" required></label>
+      <button id="authSubmit" disabled>Sign in</button>
+    </form>
+    <p role="status" id="authMessage">Checking session…</p>
+    <button class="link" id="switchAuth" disabled>Create account</button>
+    <button class="link" id="forgot" disabled>Forgot password?</button>
+    <button class="link" id="resend" disabled>Resend confirmation</button>
+    <noscript>Enable JavaScript to sign in.</noscript>
+  </article>
+</main>
+<script src="vendor/supabase-2.121.0.js"></script>
+<script type="module" src="auth.js"></script>
 </body>
 </html>
