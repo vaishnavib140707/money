@@ -1,1349 +1,264 @@
+import { authenticate, expired } from './dashboard-auth.js';
+import { byId as $, message, unwrap } from './client.js';
+import { addExpense, amount, closeDay, contribute, dateKey, monthLength, paise, total, totals } from './budget.js';
+import { store } from './storage.js';
 
-/* =========================================
-   MIDNIGHT MONEY
-   Complete monthly budget + savings tracker
-========================================= */
+const currency = new Intl.NumberFormat('en-IN', {style:'currency', currency:'INR'});
+const money = cents => currency.format(cents / 100);
+const today = dateKey(new Date());
+const month = today.slice(0,7);
+const monthLabel = key => new Date(key + '-01T12:00:00').toLocaleString('en-IN', {month:'long', year:'numeric'});
+const status = $('status');
+const main = $('overview');
+let account, cloud, records, state;
+let calendarMonth = month;
+let busy = false;
 
-
-// 1. MONTHLY DATA STORAGE
-
-const now = new Date();
-
-const monthKey =
-    now.getFullYear() + "-" +
-    String(now.getMonth() + 1).padStart(2, "0");
-
-const storageKey = "midnight-money-" + monthKey;
-
-
-function loadData() {
-    try {
-        const saved = localStorage.getItem(storageKey);
-
-        if (saved) {
-            const parsed = JSON.parse(saved);
-
-            if (
-                typeof parsed.income === "number" &&
-                Array.isArray(parsed.bills) &&
-                Array.isArray(parsed.expenses)
-            ) {
-                return {
-                    income: parsed.income,
-                    bills: parsed.bills,
-                    expenses: parsed.expenses,
-                    savings: Array.isArray(parsed.savings)
-                        ? parsed.savings
-                        : [],
-                    closedDays: Array.isArray(parsed.closedDays)
-                        ? parsed.closedDays
-                        : []
-                };
-            }
-        }
-    } catch (error) {
-        console.error("Could not load budget:", error);
+function checkDate() {
+    if (dateKey(new Date()) !== today) {
+        main.hidden = true;
+        location.reload();
+        return false;
     }
+    return true;
+}
+window.addEventListener('pageshow', event => {
+    if (event.persisted) location.reload();
+});
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) checkDate();
+});
+setInterval(checkDate, 30000);
 
-    return {
-        income: 0,
-        bills: [],
-        expenses: [],
-        savings: [],
-        closedDays: []
+async function run(label, action) {
+    if (busy || !checkDate()) return;
+    busy = main.inert = $('logoutButton').disabled = true;
+    status.textContent = label;
+    $('retry').hidden = true;
+    try {
+        await action();
+        status.textContent = 'Connected to Supabase';
+    } catch (error) {
+        if (error.name === 'AuthSessionMissingError') return expired();
+        // A database permission error can occur with a valid login. Avoid a redirect loop.
+        if (error.status === 401 && !account) return expired();
+        status.textContent = message(error);
+        $('retry').hidden = false;
+    } finally {
+        busy = main.inert = $('logoutButton').disabled = false;
+    }
+}
+
+// Only render confirmed writes. Failed requests leave form input intact.
+function change(key, edit, form) {
+    return run('Saving…', async () => {
+        const draft = structuredClone(state[key]);
+        if (edit(draft) === false) return;
+        state[key] = await records[key].save(draft);
+        form?.reset();
+        render();
+    });
+}
+
+function element(tag, text) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    return node;
+}
+
+function removeButton(collection, item) {
+    const key = collection === 'goals' ? 'goals' : 'budget';
+    const button = element('button', 'Remove');
+    button.className = 'link danger';
+    button.setAttribute('aria-label', 'Remove ' + item.name);
+    button.onclick = () => {
+        if (!confirm('Remove ' + item.name + '?')) return;
+        change(key, draft => {
+            const current = key === 'goals' ? state.goals : state.budget[collection];
+            const index = current.indexOf(item);
+            if (index < 0) throw new Error('Reload before removing this item.');
+            const list = key === 'goals' ? draft : draft[collection];
+            list.splice(index, 1);
+        });
+    };
+    return button;
+}
+
+function list(id, rows, empty, build) {
+    const container = $(id);
+    container.replaceChildren();
+    if (!rows.length) container.append(element('p', empty));
+    for (const item of rows) {
+        const row = element('div', '');
+        row.className = 'row';
+        build(row, item);
+        container.append(row);
+    }
+}
+
+function renderGoal(row, goal) {
+    const saved = paise(goal.saved);
+    const target = paise(goal.target);
+    const progress = element('progress', '');
+    progress.max = target;
+    progress.value = saved;
+    progress.setAttribute('aria-label', goal.name);
+    row.append(element('b', goal.name), element('span', money(saved) + ' / ' + money(target)), progress);
+    if (saved < target) {
+        const form = document.createElement('form');
+        const label = element('label', 'Contribution (₹)');
+        const input = document.createElement('input');
+        input.inputMode = 'decimal';
+        input.required = true;
+        label.append(input);
+        form.append(label, element('button', 'Add savings'));
+        form.onsubmit = event => {
+            event.preventDefault();
+            change('goals', goals => contribute(goals[state.goals.indexOf(goal)], input.value));
+        };
+        row.append(form);
+    } else row.append(element('span', 'Goal reached'));
+    row.append(removeButton('goals', goal));
+}
+
+function render() {
+    const b = state.budget;
+    const t = totals(b, today);
+    $('monthLabel').textContent = monthLabel(month);
+    $('balance').textContent = money(t.balance);
+    $('balance').classList.toggle('danger', t.balance < 0);
+    $('totalIncome').textContent = money(paise(b.income));
+    $('totalBills').textContent = money(t.bills);
+    $('totalSpent').textContent = money(t.spent);
+    $('usage').value = b.income ? (t.bills + t.spent + t.saved) / paise(b.income) : Number(t.balance < 0);
+    $('allocation').textContent = t.balance < 0
+        ? 'Over budget by ' + money(-t.balance)
+        : b.income ? Math.round($('usage').value * 100) + '% allocated or spent' : 'Set your monthly income to start.';
+    const remaining = t.days - Number(t.closed);
+    $('daysRemaining').textContent = remaining + (remaining === 1 ? ' spending day left' : ' spending days left') +
+        (t.closed ? ' this month.' : ', including today.');
+    $('savingsTotal').textContent = money(t.saved);
+    $('dayTitle').textContent = t.closed ? 'Today closed' : 'Left today';
+    $('dailyAllowance').textContent = money(t.left);
+    const outlook = t.days > 1 ? ' Tomorrow’s plan ' + money(t.next) + '.' : ' Last day of the month.';
+    $('forecast').textContent = (t.closed ? 'Spent ' + money(t.today) :
+        money(t.today) + ' spent of ' + money(t.target) + (t.today > t.target ? ' · Over target' : '')) + '.' + outlook;
+    $('closeDayButton').disabled = t.closed || !b.income;
+    $('incomeForm').elements.amount.placeholder = String(b.income);
+    list('billList', b.bills, 'No fixed bills.', (row, bill) =>
+        row.append(element('b', bill.name), element('span', money(paise(bill.amount))), removeButton('bills', bill)));
+    const newest = (a,b) => b.date.localeCompare(a.date);
+    list('expenseList', [...b.expenses].sort(newest), 'No purchases this month.', (row, item) => {
+        row.append(element('b', item.name), element('span', money(paise(item.amount))),
+            element('small', item.date + ' · ' + (item.category || 'Other')));
+        if (!b.closedDays.some(day => day.date === item.date)) row.append(removeButton('expenses', item));
+    });
+    list('savingsList', [...b.savings].sort(newest), 'No savings recorded yet.', (row, item) =>
+        row.append(element('span', item.date), element('b', money(paise(item.amount)))));
+    list('goalsList', state.goals, 'No goals yet.', renderGoal);
+    if (calendarMonth === month) renderCalendar(month, b);
+}
+
+function renderCalendar(key, budget) {
+    calendarMonth = key;
+    $('calendarMonth').textContent = monthLabel(key);
+    $('nextMonth').disabled = key >= month;
+    $('prevMonth').disabled = key <= '0001-01';
+    const grid = $('calendarGrid');
+    const details = $('calendarDetails');
+    details.textContent = 'Select a day. Underlined dates have expenses.';
+    grid.replaceChildren(...'SMTWTFS'.split('').map(letter => element('span', letter)));
+    for (let day = 1; day <= monthLength(key); day++) {
+        const date = key + '-' + String(day).padStart(2,'0');
+        const items = budget.expenses.filter(x => x.date === date);
+        const button = element('button', day);
+        button.setAttribute('aria-label', date + ' · ' + money(total(items)));
+        if (day === 1) button.style.gridColumnStart = new Date(date + 'T12:00:00').getDay() + 1;
+        if (items.length) button.className = 'spent';
+        if (date === today) button.setAttribute('aria-current','date');
+        button.onclick = () => {
+            grid.querySelector('[aria-pressed]')?.removeAttribute('aria-pressed');
+            button.setAttribute('aria-pressed','true');
+            details.replaceChildren(element('b', date + ' · ' + money(total(items))));
+            for (const item of items) details.append(element('p', item.name + ' · ' + money(paise(item.amount))));
+        };
+        grid.append(button);
+    }
+}
+
+function navigate(delta) {
+    run('Loading calendar…', async () => {
+        const first = new Date(calendarMonth + '-01T12:00:00');
+        first.setMonth(first.getMonth() + delta);
+        const key = dateKey(first).slice(0,7);
+        renderCalendar(key, key === month ? state.budget : await cloud.budget(key).load());
+    });
+}
+$('prevMonth').onclick = () => navigate(-1);
+$('nextMonth').onclick = () => navigate(1);
+
+function bindForm(id, key, edit) {
+    const form = $(id);
+    form.onsubmit = event => {
+        event.preventDefault();
+        change(key, draft => {
+            const fields = Object.fromEntries(new FormData(form));
+            const name = fields.description?.trim();
+            if ('description' in fields && !name) throw new Error('Enter a name or description.');
+            return edit(draft, {name, id:crypto.randomUUID(), amount:amount(fields.amount, id === 'incomeForm')}, fields);
+        }, form);
     };
 }
 
-
-let budget = {
-    income: 0,
-    bills: [],
-    expenses: [],
-    savings: [],
-    closedDays: []
+bindForm('incomeForm', 'budget', (b, item) => {
+    b.income = item.amount;
+    if (totals(b, today).balance < 0) return confirm('This creates a negative balance. Continue?');
+});
+bindForm('billForm', 'budget', (b, item) => b.bills.push(item));
+bindForm('expenseForm', 'budget', (b, item, {category,date}) => addExpense(b, {...item,category,date}, today));
+bindForm('goalForm', 'goals', (goals, {name,id,amount}) => goals.push({name,id,target:amount,saved:0}));
+const dateInput = $('expenseForm').elements.date;
+dateInput.min = month + '-01';
+dateInput.max = dateInput.defaultValue = today;
+$('closeDayButton').onclick = () => {
+    if (confirm('Lock today’s expenses and save the remaining allowance? This cannot be undone.')) {
+        change('budget', b => closeDay(b,today));
+    }
 };
 
-let budgetSaveQueue = Promise.resolve();
-function saveData() {
-    const snapshot = JSON.parse(JSON.stringify(budget));
-    try {
-        localStorage.setItem(storageKey, JSON.stringify(snapshot));
-    } catch (error) {
-        console.error("Local budget backup failed:", error);
+$('exportBackup').onclick = () => run('Preparing export…', async () => {
+    const budgets = [];
+    let offset = 0;
+    while (true) {
+        const rows = unwrap(await account.client.from('monthly_budgets').select('month,budget_data')
+            .eq('user_id', account.id).order('month').range(offset,offset+99));
+        if (!rows.length) break;
+        budgets.push(...rows);
+        offset += rows.length;
     }
-
-    budgetSaveQueue = budgetSaveQueue.catch(() => {}).then(async () => {
-        const user = await dashboardSessionReady;
-        if (!user) throw new Error("Not logged in");
-        const { error } = await dashboardSupabase
-            .from("monthly_budgets")
-            .upsert({
-                user_id: user.id,
-                month: monthKey,
-                budget_data: snapshot
-            }, { onConflict: "user_id,month" });
-        if (error) throw error;
-    }).catch(error => {
-        console.error("Cloud budget save failed:", error);
-        alert("Budget cloud save failed. Check your connection and try saving again.");
-        throw error;
-    });
-}
-
-async function loadCloudBudget(user) {
-    const { data, error } = await dashboardSupabase
-        .from("monthly_budgets")
-        .select("budget_data")
-        .eq("user_id", user.id)
-        .eq("month", monthKey)
-        .maybeSingle();
-
-    if (error) {
-        throw new Error("Could not load budget: " + error.message);
-    }
-
-    if (!data) {
-        // New user or first month: start with an empty budget.
-        return {
-            income: 0,
-            bills: [],
-            expenses: [],
-            savings: [],
-            closedDays: []
-        };
-    }
-
-    const saved = data.budget_data;
-
-    if (
-        !saved ||
-        typeof saved.income !== "number" ||
-        !Array.isArray(saved.bills) ||
-        !Array.isArray(saved.expenses) ||
-        !Array.isArray(saved.savings) ||
-        !Array.isArray(saved.closedDays)
-    ) {
-        throw new Error("Cloud budget has an invalid format.");
-    }
-
-    return saved;
-}
-
-async function loadCloudGoals(user) {
-    const { data, error } = await dashboardSupabase
-        .from("savings_goals")
-        .select("goals_data")
-        .eq("user_id", user.id)
-        .maybeSingle();
-
-    if (error) {
-        throw new Error("Could not load savings goals: " + error.message);
-    }
-
-    if (!data) return [];
-
-    if (!Array.isArray(data.goals_data)) {
-        throw new Error("Cloud savings goals have an invalid format.");
-    }
-
-    return data.goals_data;
-}
-
-// 2. HELPER FUNCTIONS
-
-
-function formatMoney(amount) {
-    return new Intl.NumberFormat("en-IN", {
-        style: "currency",
-        currency: "INR",
-        maximumFractionDigits: 2
-    }).format(amount);
-}
-
-
-function escapeHTML(value) {
-    return String(value).replace(/[&<>"']/g, function (character) {
-        const replacements = {
-            "&": "&amp;",
-            "<": "&lt;",
-            ">": "&gt;",
-            '"': "&quot;",
-            "'": "&#39;"
-        };
-
-        return replacements[character];
-    });
-}
-
-
-function getTodayString() {
-    const today = new Date();
-
-    return today.getFullYear() + "-" +
-        String(today.getMonth() + 1).padStart(2, "0") + "-" +
-        String(today.getDate()).padStart(2, "0");
-}
-
-
-function getDaysRemaining() {
-    const today = new Date();
-
-    const nextMonth = new Date(
-        today.getFullYear(),
-        today.getMonth() + 1,
-        1
-    );
-
-    const todayStart = new Date(
-        today.getFullYear(),
-        today.getMonth(),
-        today.getDate()
-    );
-
-    return Math.max(
-        1,
-        Math.round((nextMonth - todayStart) / 86400000)
-    );
-}
-
-
-function getExpensesForDate(date) {
-    return budget.expenses
-        .filter(expense => expense.date === date)
-        .reduce((total, expense) => total + expense.amount, 0);
-}
-
-
-function getClosedDay(date) {
-    return budget.closedDays.find(day => day.date === date);
-}
-
-
-function getSavingsTotal() {
-    return budget.savings.reduce(
-        (total, entry) => total + entry.amount,
-        0
-    );
-}
-
-
-// 3. BUDGET CALCULATIONS
-
-
-function getTotals() {
-    const billsTotal = budget.bills.reduce(
-        (total, bill) => total + bill.amount,
-        0
-    );
-
-    const spentTotal = budget.expenses.reduce(
-        (total, expense) => total + expense.amount,
-        0
-    );
-
-    const savingsTotal = getSavingsTotal();
-
-    // Savings are separate and cannot be used for spending.
-    const available =
-        budget.income -
-        billsTotal -
-        spentTotal -
-        savingsTotal;
-
-    const days = getDaysRemaining();
-    const today = getTodayString();
-
-    const closedToday = Boolean(getClosedDay(today));
-    const spentToday = getExpensesForDate(today);
-
-    let dailyAllowance;
-
-    if (closedToday) {
-        // Today's budget is already closed.
-        // Distribute the remaining spending balance over future days.
-        const futureDays = Math.max(0, days - 1);
-
-        dailyAllowance = futureDays > 0
-            ? Math.max(0, available) / futureDays
-            : 0;
-    } else {
-        // Keep today's target stable while purchases are being made.
-        // Previous spending and savings are already reflected in available.
-        const balanceBeforeToday = available + spentToday;
-
-        dailyAllowance = days > 0
-            ? Math.max(0, balanceBeforeToday) / days
-            : 0;
-    }
-
-    return {
-        billsTotal,
-        spentTotal,
-        savingsTotal,
-        available,
-        days,
-        dailyAllowance,
-        closedToday
-    };
-}
-
-
-// 4. MONTH LABEL
-
-
-function showMonth() {
-    document.getElementById("monthLabel").textContent =
-        new Date().toLocaleDateString("en-IN", {
-            month: "long",
-            year: "numeric"
-        });
-}
-
-
-// 5. MAIN DASHBOARD
-
-
-function renderDashboard() {
-    const totals = getTotals();
-
-    document.getElementById("income").value =
-        budget.income || "";
-
-    document.getElementById("totalIncome").textContent =
-        formatMoney(budget.income);
-
-    document.getElementById("totalBills").textContent =
-        formatMoney(totals.billsTotal);
-
-    document.getElementById("totalSpent").textContent =
-        formatMoney(totals.spentTotal);
-
-    document.getElementById("availableBalance").textContent =
-        formatMoney(totals.available);
-
-    document.getElementById("dailyAllowance").innerHTML =
-        `${formatMoney(totals.dailyAllowance)} <span>/ day</span>`;
-
-    document.getElementById("daysRemaining").textContent =
-        totals.closedToday
-            ? `${Math.max(0, totals.days - 1)} future spending day(s) remaining.`
-            : `${totals.days} spending day(s) remaining, including today.`;
-
-    // Today's budget can only be closed once.
-    const closeButton = document.getElementById("closeDayButton");
-
-    closeButton.disabled = totals.closedToday;
-
-    closeButton.textContent = totals.closedToday
-        ? "Today's budget is closed ✓"
-        : "Finish today's budget";
-
-    // Monthly progress includes bills, expenses and savings.
-    const totalUsed =
-        totals.billsTotal +
-        totals.spentTotal +
-        totals.savingsTotal;
-
-    const percentage = budget.income > 0
-        ? (totalUsed / budget.income) * 100
-        : 0;
-
-    document.getElementById("progressBar").style.width =
-        Math.min(100, Math.max(0, percentage)) + "%";
-
-    document.getElementById("progressLabel").textContent =
-        `${Math.round(percentage)}% used`;
-
-    const progressCaption =
-        document.getElementById("progressCaption");
-
-    if (budget.income <= 0) {
-        progressCaption.textContent =
-            "Enter your income to see your monthly spending progress.";
-    } else if (totals.available < 0) {
-        progressCaption.textContent =
-            `You are over budget by ${formatMoney(-totals.available)}.`;
-    } else {
-        progressCaption.textContent =
-            `${formatMoney(totalUsed)} allocated or spent out of ` +
-            `${formatMoney(budget.income)}.`;
-    }
-
-    document.getElementById("savingsTotal").textContent =
-        formatMoney(totals.savingsTotal);
-
-    renderBills();
-    renderExpenses();
-    renderSavings();
-}
-
-
-// 6. DISPLAY MONTHLY BILLS
-
-
-function renderBills() {
-    const billList = document.getElementById("billList");
-
-    if (budget.bills.length === 0) {
-        billList.innerHTML =
-            '<p class="empty-state">No bills added yet.</p>';
-        return;
-    }
-
-    billList.innerHTML = budget.bills.map(function (bill) {
-        return `
-            <div class="list-item">
-                <div class="item-info">
-                    <div class="item-name">
-                        ${escapeHTML(bill.name)}
-                    </div>
-                    <div class="item-meta">
-                        Reserved for this month
-                    </div>
-                </div>
-
-                <div class="item-right">
-                    <span class="item-amount">
-                        ${formatMoney(bill.amount)}
-                    </span>
-
-                    <button
-                        class="delete-button"
-                        data-delete-bill="${escapeHTML(bill.id)}"
-                        type="button">
-                        Delete
-                    </button>
-                </div>
-            </div>
-        `;
-    }).join("");
-}
-
-
-// 7. DISPLAY DAILY EXPENSES
-
-
-function renderExpenses() {
-    const expenseList = document.getElementById("expenseList");
-
-    const sortedExpenses = [...budget.expenses].sort(
-        (a, b) => b.date.localeCompare(a.date)
-    );
-
-    document.getElementById("transactionCount").textContent =
-        `${budget.expenses.length} transaction(s)`;
-
-    if (sortedExpenses.length === 0) {
-        expenseList.innerHTML =
-            '<p class="empty-state">Your transactions will appear here.</p>';
-        return;
-    }
-
-    expenseList.innerHTML = sortedExpenses.map(function (expense) {
-        return `
-            <div class="list-item">
-                <div class="item-info">
-                    <div class="item-name">
-                        ${escapeHTML(expense.name)}
-                    </div>
-
-                    <div class="item-meta">
-                        ${escapeHTML(expense.category)} ·
-                        ${escapeHTML(expense.date)}
-                    </div>
-                </div>
-
-                <div class="item-right">
-                    <span class="item-amount">
-                        −${formatMoney(expense.amount)}
-                    </span>
-
-                    <button
-                        class="delete-button"
-                        data-delete-expense="${escapeHTML(expense.id)}"
-                        type="button">
-                        Delete
-                    </button>
-                </div>
-            </div>
-        `;
-    }).join("");
-}
-
-
-// 8. DISPLAY SAVINGS
-
-
-function renderSavings() {
-    const savingsList = document.getElementById("savingsList");
-
-    if (budget.savings.length === 0) {
-        savingsList.innerHTML =
-            '<p class="empty-state">Your savings will appear here.</p>';
-        return;
-    }
-
-    const sortedSavings = [...budget.savings].sort(
-        (a, b) => b.date.localeCompare(a.date)
-    );
-
-    savingsList.innerHTML = sortedSavings.map(function (entry) {
-        return `
-            <div class="list-item">
-                <div class="item-info">
-                    <div class="item-name">
-                        Daily savings
-                    </div>
-
-                    <div class="item-meta">
-                        ${escapeHTML(entry.date)}
-                    </div>
-                </div>
-
-                <span class="item-amount" style="color: var(--success)">
-                    +${formatMoney(entry.amount)}
-                </span>
-            </div>
-        `;
-    }).join("");
-}
-
-
-// 9. KEEP CLOSED-DAY SAVINGS ACCURATE
-
-
-function updateSavingsForDate(date) {
-    const closedDay = getClosedDay(date);
-
-    // Do not create savings for a day that is still open.
-    if (!closedDay) return;
-
-    const spent = getExpensesForDate(date);
-
-    // Savings cannot be negative.
-    const savedAmount = Math.max(
-        0,
-        closedDay.allowance - spent
-    );
-
-    const existingEntry = budget.savings.find(
-        entry => entry.date === date
-    );
-
-    if (savedAmount > 0) {
-        if (existingEntry) {
-            existingEntry.amount = savedAmount;
-        } else {
-            budget.savings.push({
-                id: crypto.randomUUID(),
-                date: date,
-                amount: savedAmount
-            });
-        }
-    } else {
-        budget.savings = budget.savings.filter(
-            entry => entry.date !== date
-        );
-    }
-}
-
-
-// 10. SAVE MONTHLY INCOME
-
-
-document.getElementById("incomeForm").addEventListener(
-    "submit",
-    function (event) {
-        event.preventDefault();
-
-        const income = Number(
-            document.getElementById("income").value
-        );
-
-        if (!Number.isFinite(income) || income < 0) {
-            alert("Please enter a valid income amount.");
-            return;
-        }
-
-        const totals = getTotals();
-
-        if (
-            income <
-            totals.billsTotal +
-            totals.spentTotal +
-            totals.savingsTotal
-        ) {
-            const confirmed = confirm(
-                "Your income will be lower than your bills, spending " +
-                "and savings. This will put your budget over its limit. " +
-                "Continue?"
-            );
-
-            if (!confirmed) return;
-        }
-
-        budget.income = income;
-
-        saveData();
-        renderDashboard();
-    }
-);
-
-
-// 11. ADD MONTHLY BILLS
-
-
-document.getElementById("billForm").addEventListener(
-    "submit",
-    function (event) {
-        event.preventDefault();
-
-        const name =
-            document.getElementById("billName").value.trim();
-
-        const amount = Number(
-            document.getElementById("billAmount").value
-        );
-
-        if (!name || !Number.isFinite(amount) || amount <= 0) {
-            alert("Enter a bill name and a valid amount.");
-            return;
-        }
-
-        budget.bills.push({
-            id: crypto.randomUUID(),
-            name: name,
-            amount: amount
-        });
-
-        saveData();
-        renderDashboard();
-
-        document.getElementById("billForm").reset();
-    }
-);
-
-
-// 12. ADD DAILY EXPENSES
-
-
-document.getElementById("expenseForm").addEventListener(
-    "submit",
-    function (event) {
-        event.preventDefault();
-
-        const name =
-            document.getElementById("expenseName").value.trim();
-
-        const amount = Number(
-            document.getElementById("expenseAmount").value
-        );
-
-        const category =
-            document.getElementById("expenseCategory").value;
-
-        const date =
-            document.getElementById("expenseDate").value;
-
-        if (
-            !name ||
-            !Number.isFinite(amount) ||
-            amount <= 0 ||
-            !date ||
-            !/^\d{4}-\d{2}-\d{2}$/.test(date)
-        ) {
-            alert("Enter a description, valid amount and date.");
-            return;
-        }
-
-        if (date.slice(0, 7) !== monthKey) {
-            alert("Choose a date within the current month.");
-            return;
-        }
-
-        const expenseDate = new Date(date + "T00:00:00");
-
-        if (
-            Number.isNaN(expenseDate.getTime()) ||
-            expenseDate.getFullYear() + "-" +
-                String(expenseDate.getMonth() + 1).padStart(2, "0")
-                !== monthKey ||
-            expenseDate.getDate() !== Number(date.slice(8, 10))
-        ) {
-            alert("Please enter a valid date.");
-            return;
-        }
-
-        // A closed day cannot be reopened by adding another expense.
-        if (getClosedDay(date)) {
-            alert(
-                "This day's budget is closed. You cannot add another " +
-                "expense to it. Your savings remain protected."
-            );
-            return;
-        }
-
-        budget.expenses.push({
-            id: crypto.randomUUID(),
-            name: name,
-            amount: amount,
-            category: category,
-            date: date
-        });
-
-        saveData();
-        renderDashboard();
-
-        document.getElementById("expenseForm").reset();
-        document.getElementById("expenseDate").value = getTodayString();
-    }
-);
-
-
-// 13. DELETE MONTHLY BILLS
-
-
-document.getElementById("billList").addEventListener(
-    "click",
-    function (event) {
-        const button = event.target.closest("[data-delete-bill]");
-
-        if (!button) return;
-
-        const id = button.dataset.deleteBill;
-
-        budget.bills = budget.bills.filter(
-            bill => bill.id !== id
-        );
-
-        saveData();
-        renderDashboard();
-    }
-);
-
-
-// 14. DELETE DAILY EXPENSES
-
-
-document.getElementById("expenseList").addEventListener(
-    "click",
-    function (event) {
-        const button =
-            event.target.closest("[data-delete-expense]");
-
-        if (!button) return;
-
-        const id = button.dataset.deleteExpense;
-
-        const removedExpense = budget.expenses.find(
-            expense => expense.id === id
-        );
-
-        if (!removedExpense) return;
-
-        // Keep the savings record if a closed day's expense is deleted.
-        // Savings are protected once the day is closed.
-        budget.expenses = budget.expenses.filter(
-            expense => expense.id !== id
-        );
-
-        saveData();
-        renderDashboard();
-    }
-);
-
-
-// 15. CLOSE TODAY'S BUDGET
-
-
-document.getElementById("closeDayButton").addEventListener(
-    "click",
-    function () {
-        if (budget.income <= 0) {
-            alert("Please set your monthly income first.");
-            return;
-        }
-
-        const today = getTodayString();
-
-        if (getClosedDay(today)) {
-            alert("Today's budget has already been closed.");
-            return;
-        }
-
-        const totals = getTotals();
-        const spentToday = getExpensesForDate(today);
-
-        const savedAmount = Math.max(
-            0,
-            totals.dailyAllowance - spentToday
-        );
-
-        // Record today's allowance so it cannot be changed later.
-        budget.closedDays.push({
-            date: today,
-            allowance: totals.dailyAllowance
-        });
-
-        // Only leftover money enters savings.
-        if (savedAmount > 0) {
-            budget.savings.push({
-                id: crypto.randomUUID(),
-                date: today,
-                amount: savedAmount
-            });
-        }
-
-        saveData();
-        renderDashboard();
-
-        if (savedAmount > 0) {
-            alert(
-                `${formatMoney(savedAmount)} added to your savings!`
-            );
-        } else {
-            alert(
-                "Today's budget is closed. Your remaining spending " +
-                "money will be recalculated for future days."
-            );
-        }
-    }
-);
-
-
-// 16. SET TODAY'S DATE
-
-
-function setTodayDate() {
-    const dateInput = document.getElementById("expenseDate");
-
-    const today = getTodayString();
-
-    const lastDay = new Date(
-        now.getFullYear(),
-        now.getMonth() + 1,
-        0
-    ).getDate();
-
-    dateInput.value = today;
-    dateInput.min = monthKey + "-01";
-
-    dateInput.max =
-        monthKey + "-" + String(lastDay).padStart(2, "0");
-}
-
-
-// 17. START THE WEBSITE
-
-
-showMonth();
-setTodayDate();
-
-
-// ==================================
-// MIDNIGHT MONEY — DATA BACKUP
-// ==================================
-
-const exportBackupButton = document.getElementById("exportBackup");
-
-if (exportBackupButton) {
-
-    exportBackupButton.addEventListener("click", function () {
-
-        const backup = {};
-
-        const prefix = "midnight-money-";
-
-        // Collect all Midnight Money monthly records
-        for (let i = 0; i < localStorage.length; i++) {
-
-            const key = localStorage.key(i);
-
-            if (key && key.startsWith(prefix)) {
-
-                backup[key] = JSON.parse(
-                    localStorage.getItem(key)
-                );
-
-            }
-        }
-
-        if (Object.keys(backup).length === 0) {
-            alert("No budget data found to export.");
-            return;
-        }
-
-        // Create a downloadable JSON file
-        const backupFile = new Blob(
-            [JSON.stringify(backup, null, 2)],
-            { type: "application/json" }
-        );
-
-        const downloadURL = URL.createObjectURL(backupFile);
-
-        const link = document.createElement("a");
-
-        link.href = downloadURL;
-
-        link.download = "midnight-money-backup.json";
-
-        document.body.appendChild(link);
-
-        link.click();
-
-        document.body.removeChild(link);
-
-        URL.revokeObjectURL(downloadURL);
-
-        alert("Your Midnight Money backup has been downloaded!");
-
-    });
-
-}
-
-// ==================================
-// MIDNIGHT MONEY — SAVINGS GOALS
-// ==================================
-
-const goalsStorageKey = "midnight-money-savings-goals";
-
-let savingsGoals = [];
-
-const goalForm = document.getElementById("goalForm");
-const goalsList = document.getElementById("goalsList");
-
-const goalCurrency = new Intl.NumberFormat("en-IN", {
-    style: "currency",
-    currency: "INR",
-    maximumFractionDigits: 2
+    const goals = await store(account).goals.load();
+    const file = new Blob([JSON.stringify({budgets,goals}, null, 2)], {type:'application/json'});
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(file);
+    link.download = 'managing-money-' + today + '.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 });
-
-let goalsSaveQueue = Promise.resolve();
-function saveGoals() {
-    const snapshot = JSON.parse(JSON.stringify(savingsGoals));
-    try {
-        localStorage.setItem(goalsStorageKey, JSON.stringify(snapshot));
-    } catch (error) {
-        console.error("Local savings goals backup failed:", error);
-    }
-
-    goalsSaveQueue = goalsSaveQueue.catch(() => {}).then(async () => {
-        const user = await dashboardSessionReady;
-        if (!user) throw new Error("Not logged in");
-        const { error } = await dashboardSupabase
-            .from("savings_goals")
-            .upsert({
-                user_id: user.id,
-                goals_data: snapshot
-            }, { onConflict: "user_id" });
-        if (error) throw error;
-    }).catch(error => {
-        console.error("Cloud savings goals save failed:", error);
-        alert("Savings goals cloud save failed. Check your connection and try again.");
-        throw error;
-    });
-}
-
-function renderGoals() {
-
-    if (!goalsList) return;
-
-    if (savingsGoals.length === 0) {
-        goalsList.innerHTML = `
-            <p class="empty-state">
-                No savings goals yet. Create your first goal above!
-            </p>
-        `;
-        return;
-    }
-
-    goalsList.innerHTML = savingsGoals.map(goal => {
-
-        const percentage = Math.min(
-            100,
-            (goal.saved / goal.target) * 100
-        );
-
-        const completed = goal.saved >= goal.target;
-
-        return `
-            <article class="goal-card" data-goal-id="${goal.id}">
-
-                <div class="goal-card-top">
-                    <div>
-                        <h3>${escapeHTML(goal.name)}</h3>
-
-                        <p class="goal-amount">
-                            ${goalCurrency.format(goal.saved)}
-                            <span class="muted">
-                                of ${goalCurrency.format(goal.target)}
-                            </span>
-                        </p>
-                    </div>
-
-                    <span class="goal-progress-label">
-                        ${completed ? "Completed ✦" : Math.round(percentage) + "%"}
-                    </span>
-                </div>
-
-                <div class="goal-progress-track">
-                    <div
-                        class="goal-progress-fill"
-                        style="width: ${percentage}%"
-                    ></div>
-                </div>
-
-                <p class="goal-progress-label">
-                    ${completed
-                        ? "You've reached your savings target!"
-                        : goalCurrency.format(Math.max(0, goal.target - goal.saved)) + " left to reach your goal"
-                    }
-                </p>
-
-                ${completed ? "" : `
-                    <form class="goal-contribution" data-goal-id="${goal.id}">
-                        <input
-                            type="number"
-                            name="contribution"
-                            min="0.01"
-                            step="0.01"
-                            placeholder="Amount to add (₹)"
-                            required
-                        >
-
-                        <button type="submit">
-                            Add savings
-                        </button>
-                    </form>
-                `}
-
-                <button
-                    type="button"
-                    class="goal-delete"
-                    data-action="delete"
-                    data-goal-id="${goal.id}"
-                >
-                    Delete goal
-                </button>
-
-            </article>
-        `;
-
-    }).join("");
-}
-
-
-// Create a new goal
-
-if (goalForm) {
-
-    goalForm.addEventListener("submit", function(event) {
-
-        event.preventDefault();
-
-        const name = document.getElementById("goalName").value.trim();
-
-        const target = Number(
-            document.getElementById("goalTarget").value
-        );
-
-        if (!name || !Number.isFinite(target) || target <= 0) {
-            alert("Please enter a valid goal name and target amount.");
-            return;
-        }
-
-        const newGoal = {
-            id: Date.now().toString(),
-            name: name,
-            target: target,
-            saved: 0
-        };
-
-        savingsGoals.push(newGoal);
-
-        saveGoals();
-        renderGoals();
-
-        goalForm.reset();
-
-    });
-
-}
-
-
-// Add savings or delete a goal
-
-if (goalsList) {
-
-    goalsList.addEventListener("submit", function(event) {
-
-        const form = event.target.closest(".goal-contribution");
-
-        if (!form) return;
-
-        event.preventDefault();
-
-        const goalId = form.dataset.goalId;
-
-        const amount = Number(
-            form.elements.contribution.value
-        );
-
-        const goal = savingsGoals.find(
-            item => item.id === goalId
-        );
-
-        if (!goal || !Number.isFinite(amount) || amount <= 0) {
-            alert("Please enter a valid contribution.");
-            return;
-        }
-
-        goal.saved = Math.min(
-            goal.target,
-            goal.saved + amount
-        );
-
-        saveGoals();
-        renderGoals();
-
-    });
-
-
-    goalsList.addEventListener("click", function(event) {
-
-        const deleteButton = event.target.closest(
-            '[data-action="delete"]'
-        );
-
-        if (!deleteButton) return;
-
-        const goalId = deleteButton.dataset.goalId;
-
-        const confirmed = confirm(
-            "Are you sure you want to delete this savings goal?"
-        );
-
-        if (!confirmed) return;
-
-        savingsGoals = savingsGoals.filter(
-            goal => goal.id !== goalId
-        );
-
-        saveGoals();
-        renderGoals();
-
-    });
-
-}
-
-
-// Display saved goals when the website opens
-
-renderGoals();
-
-// =====================================
-// 8. MONTHLY EXPENSE CALENDAR
-// =====================================
-
-const calendarGrid = document.getElementById("calendarGrid");
-const calendarMonth = document.getElementById("calendarMonth");
-const calendarDetails = document.getElementById("calendarDetails");
-
-let calendarDate = new Date();
-let selectedCalendarDate = null;
-
-// Convert date into YYYY-MM-DD format
-function getCalendarDateKey(date) {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const day = String(date.getDate()).padStart(2, "0");
-
-    return `${year}-${month}-${day}`;
-}
-
-// Display the calendar
-function renderCalendar() {
-    if (!calendarGrid || !calendarMonth) return;
-
-    const year = calendarDate.getFullYear();
-    const month = calendarDate.getMonth();
-
-    const firstDay = new Date(year, month, 1).getDay();
-    const daysInMonth = new Date(year, month + 1, 0).getDate();
-
-    calendarMonth.textContent = calendarDate.toLocaleDateString(
-        "en-IN",
-        { month: "long", year: "numeric" }
-    );
-
-    calendarGrid.innerHTML = "";
-
-    // Empty spaces before the first day
-    for (let i = 0; i < firstDay; i++) {
-        const emptyCell = document.createElement("div");
-        emptyCell.className = "calendar-day empty";
-        calendarGrid.appendChild(emptyCell);
-    }
-
-    const todayKey = getCalendarDateKey(new Date());
-
-    // Create each day
-    for (let day = 1; day <= daysInMonth; day++) {
-        const date = new Date(year, month, day);
-        const dateKey = getCalendarDateKey(date);
-
-        const dailyExpenses = budget.expenses.filter(
-            expense => expense.date === dateKey
-        );
-
-        const dailyTotal = dailyExpenses.reduce(
-            (total, expense) => total + Number(expense.amount),
-            0
-        );
-
-        const dayButton = document.createElement("button");
-        dayButton.type = "button";
-        dayButton.className = "calendar-day";
-
-        if (dateKey === todayKey) {
-            dayButton.classList.add("today");
-        }
-
-        if (dateKey === selectedCalendarDate) {
-            dayButton.classList.add("selected");
-        }
-
-        dayButton.innerHTML = `
-            <span class="day-number">${day}</span>
-            ${
-                dailyTotal > 0
-                    ? `<span class="day-spending">${formatMoney(dailyTotal)}</span>`
-                    : ""
-            }
-        `;
-
-        dayButton.addEventListener("click", function () {
-            selectedCalendarDate = dateKey;
-            renderCalendar();
-            showCalendarDetails(dateKey);
-        });
-
-        calendarGrid.appendChild(dayButton);
-    }
-}
-
-// Show transactions for the selected date
-function showCalendarDetails(dateKey) {
-    if (!calendarDetails) return;
-
-    const dailyExpenses = budget.expenses.filter(
-        expense => expense.date === dateKey
-    );
-
-    const readableDate = new Date(
-        Number(dateKey.slice(0, 4)),
-        Number(dateKey.slice(5, 7)) - 1,
-        Number(dateKey.slice(8, 10))
-    ).toLocaleDateString("en-IN", {
-        day: "numeric",
-        month: "long",
-        year: "numeric"
-    });
-
-    if (dailyExpenses.length === 0) {
-        calendarDetails.innerHTML = `
-            <h3>${readableDate}</h3>
-            <p class="empty-state">No expenses recorded on this day.</p>
-        `;
-        return;
-    }
-
-    const dailyTotal = dailyExpenses.reduce(
-        (total, expense) => total + Number(expense.amount),
-        0
-    );
-
-    calendarDetails.innerHTML = `
-        <h3>${readableDate}</h3>
-        <p class="goal-amount">
-            Total spent: ${formatMoney(dailyTotal)}
-        </p>
-
-        <div class="item-list">
-            ${dailyExpenses.map(expense => `
-                <div class="list-item">
-                    <div class="item-info">
-                        <div class="item-name">
-                            ${escapeHTML(expense.name)}
-                        </div>
-                        <div class="item-meta">
-                            ${escapeHTML(expense.category)}
-                        </div>
-                    </div>
-
-                    <span class="item-amount">
-                        −${formatMoney(expense.amount)}
-                    </span>
-                </div>
-            `).join("")}
-        </div>
-    `;
-}
-
-// Previous month
-document.getElementById("prevMonth")?.addEventListener("click", function () {
-    calendarDate.setMonth(calendarDate.getMonth() - 1);
-    selectedCalendarDate = null;
-    renderCalendar();
-
-    calendarDetails.innerHTML = `
-        <p class="empty-state">Select a date to see your transactions.</p>
-    `;
+$('logoutButton').onclick = () => run('Signing out…', async () => {
+    unwrap(await account.client.auth.signOut({ scope:'local' }));
+    location.replace('login.html');
 });
+$('retry').onclick = () => location.reload();
 
-// Next month
-document.getElementById("nextMonth")?.addEventListener("click", function () {
-    calendarDate.setMonth(calendarDate.getMonth() + 1);
-    selectedCalendarDate = null;
-    renderCalendar();
-
-    calendarDetails.innerHTML = `
-        <p class="empty-state">Select a date to see your transactions.</p>
-    `;
+run('Checking session…', async () => {
+    account = await authenticate();
+    if (!account) return;
+    $('logoutButton').hidden = false;
+    status.textContent = 'Loading budget…';
+    cloud = store(account);
+    records = { budget:cloud.budget(month), goals:cloud.goals };
+    const [budget, goals] = await Promise.all([records.budget.load(), records.goals.load()]);
+    state = {budget, goals};
+    render();
+    main.hidden = $('nav').hidden = false;
 });
-
-// Initial display
-renderCalendar();
-
-async function startDashboard() {
-    try {
-        const user = await dashboardSessionReady;
-
-        if (!user) return;
-
-        // Load both datasets before showing anything.
-        const [cloudBudget, cloudGoals] = await Promise.all([
-            loadCloudBudget(user),
-            loadCloudGoals(user)
-        ]);
-
-        budget = cloudBudget;
-        savingsGoals = cloudGoals;
-
-        renderDashboard();
-        renderGoals();
-        renderCalendar();
-
-        document.getElementById("dashboardContent").hidden = false;
-
-    } catch (error) {
-        console.error("Dashboard loading failed:", error);
-
-        alert(
-            "Your financial data could not be loaded. " +
-            "Please check your connection and refresh the page."
-        );
-    }
-}
-
-startDashboard();

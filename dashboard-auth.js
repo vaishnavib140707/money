@@ -1,37 +1,19 @@
+import { connect, unwrap } from './client.js';
 
-const SUPABASE_URL = "https://kpgmhicedrnhuryfwvim.supabase.co";
-const SUPABASE_KEY = "sb_publishable_-2rzuGEeeHVazLPaGZ4uAQ_BA3pikRp";
+export const expired = () => location.replace('login.html?expired');
 
-const dashboardSupabase = window.supabase.createClient(
-    SUPABASE_URL,
-    SUPABASE_KEY
-);
-
-async function checkDashboardSession() {
-    const { data, error } =
-        await dashboardSupabase.auth.getUser();
-
-    if (error || !data.user) {
-        window.location.replace("login.html");
-        return null;
-    }
-
-    return data.user;
+export async function authenticate() {
+    const client = connect();
+    const {session} = unwrap(await client.auth.getSession());
+    if (!session) return expired();
+    const {user} = unwrap(await client.auth.getUser());
+    if (!user || user.id !== session.user.id) return expired();
+    client.auth.onAuthStateChange((event, current) => {
+        if (event === 'SIGNED_OUT' || !current || current.user.id !== user.id) {
+            document.body.hidden = true;
+            if (event === 'SIGNED_OUT') location.replace('login.html');
+            else expired();
+        }
+    });
+    return {client, id: user.id};
 }
-
-async function logout() {
-    const { error } =
-        await dashboardSupabase.auth.signOut();
-
-    if (error) {
-        alert("Unable to log out. Please try again.");
-        return;
-    }
-
-    window.location.replace("login.html");
-}
-
-document.getElementById("logoutButton")
-    ?.addEventListener("click", logout);
-
-const dashboardSessionReady = checkDashboardSession();
